@@ -1,0 +1,92 @@
+name: Build Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # If the project is still inside a zip in the repo, unpack it.
+      - name: Find the project
+        id: proj
+        run: |
+          if [ ! -f app/build.gradle.kts ]; then
+            unzip -q "*.zip"
+            echo "dir=PulseMusic" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      # Uses your own key if you added the KEYSTORE_* secrets, otherwise makes a throwaway one.
+      - name: Prepare signing key
+        id: key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEYPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            PASS="$S_PASS"; ALIAS="$S_ALIAS"; KEYPASS="${S_KEYPASS:-$S_PASS}"
+            echo "own_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No signing key secrets found. Using a throwaway key: this APK will NOT install over an earlier build. Run the 'Create signing key' workflow once and add the secrets (see README)."
+            PASS="pulsemusic"; ALIAS="pulse"; KEYPASS="pulsemusic"
+            keytool -genkeypair -v -keystore "$KS" -storepass "$PASS" -keypass "$KEYPASS" \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Pulse Music, O=Pulse, C=US"
+          fi
+          echo "KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEYPASS" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: gradle assembleRelease bundleRelease --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: |
+          cp "${{ steps.proj.outputs.dir }}"/app/build/outputs/apk/release/*.apk PulseMusic.apk
+          cp "${{ steps.proj.outputs.dir }}"/app/build/outputs/bundle/release/*.aab PulseMusic.aab
+          ls -la PulseMusic.apk PulseMusic.aab
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PulseMusic-release-apk
+          path: PulseMusic.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PulseMusic-release-aab
+          path: PulseMusic.aab
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Pulse Music v1.0.${{ github.run_number }}
+          prerelease: ${{ steps.key.outputs.own_key != 'true' }}
+          files: |
+            PulseMusic.apk
+            PulseMusic.aab
+            
